@@ -55,10 +55,18 @@ public final class MainActivity extends Activity {
             root.addView(buildPatchRow(patch, density));
         }
 
+        TextView logPath = new TextView(this);
+        logPath.setTextSize(13f);
+        logPath.setTextColor(Color.DKGRAY);
+        logPath.setPadding(0, Math.round(16f * density), 0, 0);
+        logPath.setText("Hook 日志目录：/data/system/PatchModule/\n"
+                + "日志文件：patchmodule.log（目录不可写时会回退，实际路径见 LSPosed 日志）");
+        root.addView(logPath);
+
         mStatus = new TextView(this);
         mStatus.setTextSize(13f);
         mStatus.setTextColor(Color.DKGRAY);
-        mStatus.setPadding(0, Math.round(16f * density), 0, 0);
+        mStatus.setPadding(0, Math.round(10f * density), 0, 0);
         root.addView(mStatus);
 
         return root;

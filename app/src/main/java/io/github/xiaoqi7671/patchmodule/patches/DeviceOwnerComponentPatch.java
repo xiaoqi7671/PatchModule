@@ -5,10 +5,12 @@ import android.util.Log;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
+import io.github.xiaoqi7671.patchmodule.ModuleLog;
 import io.github.xiaoqi7671.patchmodule.SystemPatch;
 
 /**
@@ -27,6 +29,7 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
     private static final long LOG_INTERVAL_MS = 5_000L;
 
     private static final AtomicLong LAST_MISMATCH_LOG_AT = new AtomicLong(0L);
+    private static final AtomicInteger CALL_LOG_COUNT = new AtomicInteger(0);
     private static volatile Field mDataField;
     private static volatile Field mDeviceOwnerField;
     private static volatile Field adminField;
@@ -82,7 +85,9 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
         if (!mEnabled) {
             try {
                 oldHandle.unhook();
+                ModuleLog.i("补丁[" + ID + "] 热重载：已卸载旧 Hook");
             } catch (Throwable t) {
+                ModuleLog.e("补丁[" + ID + "] 热重载：卸载旧 Hook 失败", t);
                 module.log(Log.WARN, TAG, "卸载上一代补丁 Hook 失败[" + ID + "]", t);
             }
             mHandle = null;
@@ -91,7 +96,9 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
         try {
             // 热重载：用新代码的 Hooker 原子替换上一代 Hook，避免重复 Hook 或空窗。
             mHandle = oldHandle.replaceHook(createHooker());
+            ModuleLog.i("补丁[" + ID + "] 热重载：已原子替换旧 Hook handle=" + mHandle);
         } catch (Throwable t) {
+            ModuleLog.e("补丁[" + ID + "] 热重载：替换旧 Hook 失败，改为重新安装", t);
             module.log(Log.WARN, TAG, "原子替换旧 Hook 失败，改为重新安装[" + ID + "]", t);
             try {
                 oldHandle.unhook();
@@ -114,7 +121,10 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
                     .setPriority(XposedInterface.PRIORITY_HIGHEST)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(createHooker());
+            ModuleLog.i("补丁[" + ID + "] Hook 安装成功: " + method.toGenericString()
+                    + " handle=" + mHandle);
         } catch (Throwable t) {
+            ModuleLog.e("补丁[" + ID + "] Hook 安装失败", t);
             mModule.log(Log.ERROR, TAG, "安装补丁失败[" + ID + "]: " + t, t);
             throw new IllegalStateException("install " + ID + " failed", t);
         }
@@ -126,7 +136,9 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
         if (handle == null) return;
         try {
             handle.unhook();
+            ModuleLog.i("补丁[" + ID + "] 已卸载 Hook");
         } catch (Throwable t) {
+            ModuleLog.e("补丁[" + ID + "] 卸载 Hook 失败", t);
             if (mModule != null) {
                 mModule.log(Log.WARN, TAG, "卸载补丁 Hook 失败[" + ID + "]", t);
             }
@@ -150,21 +162,28 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
                 return chain.proceed();
             }
 
+            Object original = null;
+            boolean originalThrew = false;
             if (admin != null) {
-                Object original = null;
-                boolean originalThrew = false;
                 try {
                     original = chain.proceed();
                 } catch (Throwable t) {
                     originalThrew = true;
+                    ModuleLog.w("补丁[" + ID + "] 原 getDeviceOwnerComponent() 调用异常，已按 admin 返回", t);
                     logThrottled(module, Log.WARN,
                             "原 getDeviceOwnerComponent() 调用异常，已按 admin 返回: " + t, t);
                 }
                 if (!originalThrew && original == null) {
+                    ModuleLog.w("补丁[" + ID + "] 检测到 getDeviceOwnerComponent() 返回 null 但 mDeviceOwner.admin 非空，已按 admin 修正");
                     logThrottled(module, Log.WARN,
                             "检测到 getDeviceOwnerComponent() 返回 null 但 mDeviceOwner.admin 非空，已按 admin 修正",
                             null);
                 }
+            }
+            int callNo = CALL_LOG_COUNT.incrementAndGet();
+            if (callNo <= 5) {
+                ModuleLog.i("补丁[" + ID + "] 第" + callNo + "次调用: admin=" + admin
+                        + " original=" + (originalThrew ? "<threw>" : original));
             }
             // 与原始字节码一致：mDeviceOwner 为空或 admin 为空时返回 null，否则返回 admin。
             return admin;

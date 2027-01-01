@@ -24,11 +24,14 @@ public final class PatchModuleEntry extends XposedModule {
 
     @Override
     public void onSystemServerStarting(XposedModuleInterface.SystemServerStartingParam param) {
+        ModuleLog.init("onSystemServerStarting");
         init(param.getClassLoader(), null);
     }
 
     @Override
     public boolean onHotReloading(XposedModuleInterface.HotReloadingParam param) {
+        ModuleLog.i("收到热重载请求 onHotReloading，保存 system_server ClassLoader="
+                + mHostClassLoader + "，注销旧配置监听");
         // 保存宿主（system_server）ClassLoader 给新一代代码使用，它不属于模块 ClassLoader。
         param.setSavedInstanceState(mHostClassLoader);
         unregisterPrefsListener();
@@ -37,20 +40,39 @@ public final class PatchModuleEntry extends XposedModule {
 
     @Override
     public void onHotReloaded(XposedModuleInterface.HotReloadedParam param) {
+        ModuleLog.init("onHotReloaded");
         ClassLoader classLoader = param.getSavedInstanceState() instanceof ClassLoader
                 ? (ClassLoader) param.getSavedInstanceState()
                 : mHostClassLoader;
-        init(classLoader, param.getOldHookHandles());
+        List<XposedInterface.HookHandle> oldHandles = param.getOldHookHandles();
+        StringBuilder ids = new StringBuilder();
+        for (XposedInterface.HookHandle handle : oldHandles) {
+            try {
+                if (ids.length() > 0) ids.append(", ");
+                ids.append(handle.getId());
+            } catch (Throwable t) {
+                ids.append("<id-error:").append(t).append(">");
+            }
+        }
+        ModuleLog.i("热重载 onHotReloaded: process=" + param.getProcessName()
+                + " savedLoader=" + (classLoader != null)
+                + " oldHandles(" + oldHandles.size() + ")=" + ids);
+        init(classLoader, oldHandles);
     }
 
     private void init(ClassLoader classLoader, List<XposedInterface.HookHandle> oldHandles) {
         mHostClassLoader = classLoader;
         mPatches = PatchRegistry.all();
+        ModuleLog.i("开始初始化补丁: hostClassLoader=" + classLoader
+                + " 模式=" + (oldHandles == null ? "首次加载" : "热重载接续")
+                + " 补丁数量=" + mPatches.size());
 
         SharedPreferences prefs = null;
         try {
             prefs = getRemotePreferences(PatchConfig.PREFS_GROUP);
+            ModuleLog.i("RemotePreferences 已获取: group=" + PatchConfig.PREFS_GROUP + " prefs=" + prefs);
         } catch (Throwable t) {
+            ModuleLog.e("无法读取远程配置，使用默认值（全部启用）", t);
             log(Log.WARN, TAG, "无法读取远程配置，使用默认值（全部启用）", t);
         }
         mRemotePrefs = prefs;
@@ -58,6 +80,8 @@ public final class PatchModuleEntry extends XposedModule {
         for (SystemPatch patch : mPatches) {
             boolean enabled = prefs == null
                     || prefs.getBoolean(PatchConfig.keyFor(patch.id()), true);
+            ModuleLog.i("补丁[" + patch.id() + "] 配置值=" + enabled
+                    + " (key=" + PatchConfig.keyFor(patch.id()) + ")");
             try {
                 // 先记录期望状态；此时 mModule 为空，仅更新开关标记。
                 patch.setEnabled(enabled);
@@ -65,11 +89,16 @@ public final class PatchModuleEntry extends XposedModule {
                     patch.attach(this, classLoader);
                 } else {
                     XposedInterface.HookHandle oldHandle = findByHookId(oldHandles, patch.id());
+                    ModuleLog.i("补丁[" + patch.id() + "] 热重载旧 handle="
+                            + (oldHandle == null ? "null" : safeHandleId(oldHandle)));
                     patch.restore(this, classLoader, oldHandle);
                 }
-                log(Log.INFO, TAG, "补丁状态[" + patch.id() + "]: "
-                        + (patch.isEnabled() ? "已启用" : "已关闭") + " - " + patch.description());
+                ModuleLog.i("补丁状态[" + patch.id() + "]: "
+                        + (patch.isEnabled() ? "已启用" : "已关闭")
+                        + (enabled ? "" : "（未安装 Hook）")
+                        + " - " + patch.description());
             } catch (Throwable t) {
+                ModuleLog.e("补丁初始化失败[" + patch.id() + "]", t);
                 log(Log.ERROR, TAG, "补丁初始化失败[" + patch.id() + "]", t);
             }
         }
@@ -82,16 +111,22 @@ public final class PatchModuleEntry extends XposedModule {
                         boolean enabled = sharedPreferences.getBoolean(key, true);
                         try {
                             patch.setEnabled(enabled);
+                            ModuleLog.i("补丁开关更新[" + patch.id() + "]: "
+                                    + (enabled ? "已启用" : "已关闭"));
                             log(Log.INFO, TAG, "补丁开关更新[" + patch.id() + "]: "
                                     + (enabled ? "已启用" : "已关闭"));
                         } catch (Throwable t) {
+                            ModuleLog.e("切换补丁失败[" + patch.id() + "]", t);
                             log(Log.ERROR, TAG, "切换补丁失败[" + patch.id() + "]", t);
                         }
                     }
                 }
             };
             prefs.registerOnSharedPreferenceChangeListener(mPrefsListener);
+            ModuleLog.i("已注册远程配置监听");
             log(Log.INFO, TAG, "已注册远程配置监听");
+        } else {
+            ModuleLog.w("未注册远程配置监听（prefs 为空）");
         }
     }
 
@@ -103,6 +138,14 @@ public final class PatchModuleEntry extends XposedModule {
             }
         }
         mPrefsListener = null;
+    }
+
+    private static String safeHandleId(XposedInterface.HookHandle handle) {
+        try {
+            return String.valueOf(handle.getId());
+        } catch (Throwable t) {
+            return "<error:" + t + ">";
+        }
     }
 
     private static XposedInterface.HookHandle findByHookId(
