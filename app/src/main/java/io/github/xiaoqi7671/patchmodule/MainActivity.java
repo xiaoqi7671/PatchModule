@@ -1,36 +1,94 @@
 package io.github.xiaoqi7671.patchmodule;
 
 import android.app.Activity;
+import android.content.SharedPreferences;
+import android.graphics.Color;
 import android.os.Bundle;
-import android.view.Gravity;
+import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
+    private SharedPreferences mPrefs;
+    private TextView mStatus;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        TextView view = new TextView(this);
-        view.setText(buildText());
-        view.setTextSize(16f);
-        view.setLineSpacing(0f, 1.25f);
-        int padding = Math.round(24f * getResources().getDisplayMetrics().density);
-        view.setPadding(padding, padding, padding, padding);
-        view.setGravity(Gravity.START);
-        setContentView(view);
+        mPrefs = getSharedPreferences(PatchConfig.PREFS_GROUP, MODE_PRIVATE);
+        PatchBridge.install(getApplicationContext());
+        PatchBridge.setStateChangedListener(() -> runOnUiThread(this::refreshStatus));
+        setContentView(buildContent());
+        refreshStatus();
     }
 
-    private String buildText() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("补丁模块\n\n");
-        sb.append("用于集中修复系统层小问题的 LSPosed 模块。\n\n");
-        sb.append("已内置补丁：\n");
+    @Override
+    protected void onDestroy() {
+        PatchBridge.setStateChangedListener(null);
+        super.onDestroy();
+    }
+
+    private View buildContent() {
+        float density = getResources().getDisplayMetrics().density;
+        int padding = Math.round(20f * density);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.WHITE);
+        root.setPadding(padding, padding, padding, padding);
+
+        TextView title = new TextView(this);
+        title.setText("补丁模块");
+        title.setTextSize(24f);
+        title.setTextColor(Color.BLACK);
+        root.addView(title);
+
+        TextView intro = new TextView(this);
+        intro.setText("系统层小问题修复。开关变更会同步到 system_server 并触发热重载，无需重启设备。");
+        intro.setTextSize(14f);
+        intro.setTextColor(Color.DKGRAY);
+        intro.setPadding(0, Math.round(6f * density), 0, Math.round(16f * density));
+        root.addView(intro);
+
         for (SystemPatch patch : PatchRegistry.all()) {
-            sb.append("• ").append(patch.description()).append('\n');
+            root.addView(buildPatchRow(patch, density));
         }
-        sb.append("\n启用方式：\n");
-        sb.append("在 LSPosed 中启用本模块，作用域勾选「系统」，然后重启设备。\n\n");
-        sb.append("说明：\n");
-        sb.append("以后遇到适合在系统层兜底修复的小问题，统一往这里加补丁。");
-        return sb.toString();
+
+        mStatus = new TextView(this);
+        mStatus.setTextSize(13f);
+        mStatus.setTextColor(Color.DKGRAY);
+        mStatus.setPadding(0, Math.round(16f * density), 0, 0);
+        root.addView(mStatus);
+
+        return root;
+    }
+
+    private View buildPatchRow(SystemPatch patch, float density) {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(0, Math.round(12f * density), 0, Math.round(12f * density));
+
+        Switch toggle = new Switch(this);
+        toggle.setText(patch.description());
+        toggle.setTextSize(15f);
+        toggle.setTextColor(Color.BLACK);
+        toggle.setChecked(PatchConfig.isEnabled(this, patch.id()));
+        toggle.setOnCheckedChangeListener((button, isChecked) -> {
+            mPrefs.edit().putBoolean(PatchConfig.keyFor(patch.id()), isChecked).apply();
+            PatchBridge.onPatchToggleChanged(patch.id(), isChecked);
+            refreshStatus();
+        });
+        container.addView(toggle);
+        return container;
+    }
+
+    private void refreshStatus() {
+        if (mStatus == null) return;
+        if (PatchBridge.isServiceConnected()) {
+            mStatus.setText("LSPosed 服务：已连接（开关即时生效，并请求热重载）");
+        } else {
+            mStatus.setText("LSPosed 服务：未连接（请确认已通过 LSPosed 管理器打开并启用模块）");
+        }
     }
 }

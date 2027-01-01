@@ -6,12 +6,12 @@
         android:description="@string/module_description"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
+        <!-- 不声明 LAUNCHER，桌面不显示图标；仅保留 LSPosed 管理器的模块设置入口。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>

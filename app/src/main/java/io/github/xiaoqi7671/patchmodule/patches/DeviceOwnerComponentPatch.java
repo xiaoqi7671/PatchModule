@@ -31,6 +31,11 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
     private static volatile Field mDeviceOwnerField;
     private static volatile Field adminField;
 
+    private volatile boolean mEnabled;
+    private XposedModule mModule;
+    private ClassLoader mClassLoader;
+    private XposedInterface.HookHandle mHandle;
+
     @Override
     public String id() {
         return ID;
@@ -42,52 +47,128 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
     }
 
     @Override
-    public void install(XposedModule module, ClassLoader classLoader) {
+    public boolean isEnabled() {
+        return mEnabled;
+    }
+
+    @Override
+    public void setEnabled(boolean enabled) {
+        if (mEnabled == enabled) return;
+        mEnabled = enabled;
+        if (mModule == null) return;
+        if (enabled) {
+            installHook();
+        } else {
+            unhook();
+        }
+    }
+
+    @Override
+    public void attach(XposedModule module, ClassLoader classLoader) {
+        mModule = module;
+        mClassLoader = classLoader;
+        if (mEnabled) installHook();
+    }
+
+    @Override
+    public void restore(XposedModule module, ClassLoader classLoader,
+                        XposedInterface.HookHandle oldHandle) {
+        mModule = module;
+        mClassLoader = classLoader;
+        if (oldHandle == null) {
+            if (mEnabled) installHook();
+            return;
+        }
+        if (!mEnabled) {
+            try {
+                oldHandle.unhook();
+            } catch (Throwable t) {
+                module.log(Log.WARN, TAG, "卸载上一代补丁 Hook 失败[" + ID + "]", t);
+            }
+            mHandle = null;
+            return;
+        }
+        try {
+            // 热重载：用新代码的 Hooker 原子替换上一代 Hook，避免重复 Hook 或空窗。
+            mHandle = oldHandle.replaceHook(createHooker());
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "原子替换旧 Hook 失败，改为重新安装[" + ID + "]", t);
+            try {
+                oldHandle.unhook();
+            } catch (Throwable ignored) {
+            }
+            mHandle = null;
+            installHook();
+        }
+    }
+
+    private void installHook() {
+        if (mHandle != null) return;
         try {
             Class<?> ownersClass = Class.forName(
-                    "com.android.server.devicepolicy.Owners", false, classLoader);
+                    "com.android.server.devicepolicy.Owners", false, mClassLoader);
             Method method = ownersClass.getDeclaredMethod("getDeviceOwnerComponent");
             method.setAccessible(true);
-            module.hook(method)
+            mHandle = mModule.hook(method)
                     .setId(ID)
                     .setPriority(XposedInterface.PRIORITY_HIGHEST)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object owners = chain.getThisObject();
-                        if (owners == null) return chain.proceed();
-
-                        Object admin;
-                        try {
-                            admin = readAdmin(owners);
-                        } catch (Throwable t) {
-                            logThrottled(module, Log.WARN,
-                                    "读取 mDeviceOwner.admin 失败，回退原实现: " + t, t);
-                            return chain.proceed();
-                        }
-
-                        if (admin != null) {
-                            Object original = null;
-                            boolean originalThrew = false;
-                            try {
-                                original = chain.proceed();
-                            } catch (Throwable t) {
-                                originalThrew = true;
-                                logThrottled(module, Log.WARN,
-                                        "原 getDeviceOwnerComponent() 调用异常，已按 admin 返回: " + t, t);
-                            }
-                            if (!originalThrew && original == null) {
-                                logThrottled(module, Log.WARN,
-                                        "检测到 getDeviceOwnerComponent() 返回 null 但 mDeviceOwner.admin 非空，已按 admin 修正",
-                                        null);
-                            }
-                        }
-                        // 与原始字节码一致：mDeviceOwner 为空或 admin 为空时返回 null，否则返回 admin。
-                        return admin;
-                    });
+                    .intercept(createHooker());
         } catch (Throwable t) {
-            module.log(Log.ERROR, TAG, "安装补丁失败[" + ID + "]: " + t, t);
+            mModule.log(Log.ERROR, TAG, "安装补丁失败[" + ID + "]: " + t, t);
             throw new IllegalStateException("install " + ID + " failed", t);
         }
+    }
+
+    private void unhook() {
+        XposedInterface.HookHandle handle = mHandle;
+        mHandle = null;
+        if (handle == null) return;
+        try {
+            handle.unhook();
+        } catch (Throwable t) {
+            if (mModule != null) {
+                mModule.log(Log.WARN, TAG, "卸载补丁 Hook 失败[" + ID + "]", t);
+            }
+        }
+    }
+
+    private XposedInterface.Hooker createHooker() {
+        final XposedModule module = mModule;
+        return chain -> {
+            if (!mEnabled) return chain.proceed();
+
+            Object owners = chain.getThisObject();
+            if (owners == null) return chain.proceed();
+
+            Object admin;
+            try {
+                admin = readAdmin(owners);
+            } catch (Throwable t) {
+                logThrottled(module, Log.WARN,
+                        "读取 mDeviceOwner.admin 失败，回退原实现: " + t, t);
+                return chain.proceed();
+            }
+
+            if (admin != null) {
+                Object original = null;
+                boolean originalThrew = false;
+                try {
+                    original = chain.proceed();
+                } catch (Throwable t) {
+                    originalThrew = true;
+                    logThrottled(module, Log.WARN,
+                            "原 getDeviceOwnerComponent() 调用异常，已按 admin 返回: " + t, t);
+                }
+                if (!originalThrew && original == null) {
+                    logThrottled(module, Log.WARN,
+                            "检测到 getDeviceOwnerComponent() 返回 null 但 mDeviceOwner.admin 非空，已按 admin 修正",
+                            null);
+                }
+            }
+            // 与原始字节码一致：mDeviceOwner 为空或 admin 为空时返回 null，否则返回 admin。
+            return admin;
+        };
     }
 
     private static Object readAdmin(Object owners) throws Exception {
@@ -130,6 +211,7 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
     }
 
     private static void logThrottled(XposedModule module, int priority, String message, Throwable t) {
+        if (module == null) return;
         long now = SystemClock.uptimeMillis();
         long last = LAST_MISMATCH_LOG_AT.get();
         if (now - last < LOG_INTERVAL_MS) return;
