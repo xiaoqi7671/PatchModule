@@ -52,7 +52,7 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
     }
 
     @Override
-    public void setEnabled(boolean enabled) {
+    public synchronized void setEnabled(boolean enabled) {
         if (mEnabled == enabled) return;
         mEnabled = enabled;
         if (mModule == null) return;
@@ -64,15 +64,15 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
     }
 
     @Override
-    public void attach(XposedModule module, ClassLoader classLoader) {
+    public synchronized void attach(XposedModule module, ClassLoader classLoader) {
         mModule = module;
         mClassLoader = classLoader;
         if (mEnabled) installHook();
     }
 
     @Override
-    public void restore(XposedModule module, ClassLoader classLoader,
-                        XposedInterface.HookHandle oldHandle) {
+    public synchronized void restore(XposedModule module, ClassLoader classLoader,
+                                    XposedInterface.HookHandle oldHandle) {
         mModule = module;
         mClassLoader = classLoader;
         if (oldHandle == null) {
