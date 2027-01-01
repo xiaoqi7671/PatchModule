@@ -1,12 +1,12 @@
 package io.github.xiaoqi7671.patchmodule.patches;
 
-import android.os.SystemClock;
+import android.content.ComponentName;
 import android.util.Log;
 
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -14,25 +14,28 @@ import io.github.xiaoqi7671.patchmodule.ModuleLog;
 import io.github.xiaoqi7671.patchmodule.SystemPatch;
 
 /**
- * 修复 HyperOS 等系统中
- * {@code Owners#getDeviceOwnerComponent()} 在 {@code mDeviceOwner.admin} 非空时却返回 null，
- * 导致 {@code DevicePolicyManagerService#isUidDeviceOwnerLocked()} 对 null 调用
- * {@code getPackageName()} 崩溃，进而让前台服务通知抛出
+ * 修复 {@code DevicePolicyManagerService#isUidDeviceOwnerLocked(int)} 在
+ * {@code Owners#getDeviceOwnerComponent()} 于崩溃现场返回 null 时，对 null 调用
+ * {@code getPackageName()} 抛出 NullPointerException，进而让前台服务通知抛出
  * {@code SecurityException: Invalid FGS notification} 的问题。
  *
- * <p>原始字节码语义就是返回 {@code mData.mDeviceOwner.admin}（无 owner 时返回 null），
- * 补丁以最高优先级直接读取该字段返回，不改变设备所有者的识别结果。</p>
+ * <p>之前直接 Hook getter {@code Owners#getDeviceOwnerComponent()} 的方案在真机崩溃路径中
+ * 没有触发，说明该调用被其他 Hook 短路或内联绕过。现在把 Hook 安装到崩溃堆栈内真实出现的
+ * {@code isUidDeviceOwnerLocked} 上，不再调用可能返回 null 的 getter，而是直接读取
+ * {@code mOwners.mData.mDeviceOwner.admin} 并按原字节码逻辑比对 uid 的包名列表。</p>
  */
 public final class DeviceOwnerComponentPatch implements SystemPatch {
     private static final String TAG = "PatchModule";
     private static final String ID = "owners-device-owner-component";
-    private static final long LOG_INTERVAL_MS = 5_000L;
 
-    private static final AtomicLong LAST_MISMATCH_LOG_AT = new AtomicLong(0L);
     private static final AtomicInteger CALL_LOG_COUNT = new AtomicInteger(0);
+    private static volatile Field mOwnersField;
+    private static volatile Field mInjectorField;
     private static volatile Field mDataField;
     private static volatile Field mDeviceOwnerField;
     private static volatile Field adminField;
+    private static volatile Method getIPackageManagerMethod;
+    private static volatile Method getPackagesForUidMethod;
 
     private volatile boolean mEnabled;
     private XposedModule mModule;
@@ -46,7 +49,7 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
 
     @Override
     public String description() {
-        return "修复 Owners#getDeviceOwnerComponent() 运行期返回 null 导致的前台服务通知崩溃";
+        return "修复 isUidDeviceOwnerLocked 对 null 设备所有者调用 getPackageName 导致的 FGS 通知崩溃";
     }
 
     @Override
@@ -82,40 +85,75 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
             if (mEnabled) installHook();
             return;
         }
-        if (!mEnabled) {
+
+        Method target = null;
+        if (mEnabled) {
             try {
-                oldHandle.unhook();
-                ModuleLog.i("补丁[" + ID + "] 热重载：已卸载旧 Hook");
+                target = resolveTargetMethod();
             } catch (Throwable t) {
-                ModuleLog.e("补丁[" + ID + "] 热重载：卸载旧 Hook 失败", t);
-                module.log(Log.WARN, TAG, "卸载上一代补丁 Hook 失败[" + ID + "]", t);
+                ModuleLog.e("补丁[" + ID + "] 热重载：解析新目标方法失败", t);
             }
+        }
+
+        boolean sameTarget = false;
+        try {
+            Executable oldExecutable = oldHandle.getExecutable();
+            sameTarget = target != null && oldExecutable != null
+                    && oldExecutable.equals(target);
+        } catch (Throwable ignored) {
+        }
+
+        if (!mEnabled) {
+            unhookOld(oldHandle);
             mHandle = null;
             return;
         }
-        try {
-            // 热重载：用新代码的 Hooker 原子替换上一代 Hook，避免重复 Hook 或空窗。
-            mHandle = oldHandle.replaceHook(createHooker());
-            ModuleLog.i("补丁[" + ID + "] 热重载：已原子替换旧 Hook handle=" + mHandle);
-        } catch (Throwable t) {
-            ModuleLog.e("补丁[" + ID + "] 热重载：替换旧 Hook 失败，改为重新安装", t);
-            module.log(Log.WARN, TAG, "原子替换旧 Hook 失败，改为重新安装[" + ID + "]", t);
+
+        if (sameTarget) {
             try {
-                oldHandle.unhook();
-            } catch (Throwable ignored) {
+                // 同一个目标方法：原子替换 Hooker，避免重复安装或空窗。
+                mHandle = oldHandle.replaceHook(createHooker());
+                ModuleLog.i("补丁[" + ID + "] 热重载：已原子替换旧 Hook handle=" + mHandle);
+                return;
+            } catch (Throwable t) {
+                ModuleLog.e("补丁[" + ID + "] 热重载：替换旧 Hook 失败，改为重新安装", t);
             }
-            mHandle = null;
-            installHook();
+        } else {
+            ModuleLog.i("补丁[" + ID + "] 热重载：旧 Hook 目标("
+                    + safeExecutableString(oldHandle) + ")与新目标(" + target
+                    + ")不同，卸载旧 Hook 后重新安装");
         }
+
+        unhookOld(oldHandle);
+        mHandle = null;
+        installHook();
+    }
+
+    private void unhookOld(XposedInterface.HookHandle oldHandle) {
+        try {
+            oldHandle.unhook();
+            ModuleLog.i("补丁[" + ID + "] 热重载：已卸载旧 Hook");
+        } catch (Throwable t) {
+            ModuleLog.e("补丁[" + ID + "] 热重载：卸载旧 Hook 失败", t);
+            if (mModule != null) {
+                mModule.log(Log.WARN, TAG, "卸载上一代补丁 Hook 失败[" + ID + "]", t);
+            }
+        }
+    }
+
+    private Method resolveTargetMethod() throws Exception {
+        Class<?> dpmClass = Class.forName(
+                "com.android.server.devicepolicy.DevicePolicyManagerService",
+                false, mClassLoader);
+        Method method = dpmClass.getDeclaredMethod("isUidDeviceOwnerLocked", int.class);
+        method.setAccessible(true);
+        return method;
     }
 
     private void installHook() {
         if (mHandle != null) return;
         try {
-            Class<?> ownersClass = Class.forName(
-                    "com.android.server.devicepolicy.Owners", false, mClassLoader);
-            Method method = ownersClass.getDeclaredMethod("getDeviceOwnerComponent");
-            method.setAccessible(true);
+            Method method = resolveTargetMethod();
             mHandle = mModule.hook(method)
                     .setId(ID)
                     .setPriority(XposedInterface.PRIORITY_HIGHEST)
@@ -147,50 +185,65 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
 
     private XposedInterface.Hooker createHooker() {
         final XposedModule module = mModule;
+        final ClassLoader classLoader = mClassLoader;
         return chain -> {
             if (!mEnabled) return chain.proceed();
 
-            Object owners = chain.getThisObject();
-            if (owners == null) return chain.proceed();
-
-            Object admin;
+            int uid;
             try {
-                admin = readAdmin(owners);
+                uid = (Integer) chain.getArg(0);
             } catch (Throwable t) {
-                logThrottled(module, Log.WARN,
-                        "读取 mDeviceOwner.admin 失败，回退原实现: " + t, t);
+                ModuleLog.e("补丁[" + ID + "] 读取 uid 参数失败，回退原实现", t);
                 return chain.proceed();
             }
 
-            Object original = null;
-            boolean originalThrew = false;
-            if (admin != null) {
+            try {
+                Object dpm = chain.getThisObject();
+                ComponentName admin = readDeviceOwnerComponent(dpm);
+                String ownerPkg = admin == null ? null : admin.getPackageName();
+                boolean result = false;
+                if (ownerPkg != null) {
+                    String[] pkgs = getPackagesForUid(dpm, uid, classLoader);
+                    if (pkgs != null) {
+                        for (String pkg : pkgs) {
+                            if (ownerPkg.equals(pkg)) {
+                                result = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                int callNo = CALL_LOG_COUNT.incrementAndGet();
+                if (callNo <= 5) {
+                    ModuleLog.i("补丁[" + ID + "] 第" + callNo + "次调用: uid=" + uid
+                            + " admin=" + admin + " ownerPkg=" + ownerPkg + " result=" + result);
+                }
+                return result;
+            } catch (Throwable t) {
+                ModuleLog.e("补丁[" + ID + "] 直接计算设备所有者失败，回退原实现", t);
+                if (module != null) {
+                    module.log(Log.WARN, TAG,
+                            "直接计算设备所有者失败，回退原实现[" + ID + "]", t);
+                }
                 try {
-                    original = chain.proceed();
-                } catch (Throwable t) {
-                    originalThrew = true;
-                    ModuleLog.w("补丁[" + ID + "] 原 getDeviceOwnerComponent() 调用异常，已按 admin 返回", t);
-                    logThrottled(module, Log.WARN,
-                            "原 getDeviceOwnerComponent() 调用异常，已按 admin 返回: " + t, t);
-                }
-                if (!originalThrew && original == null) {
-                    ModuleLog.w("补丁[" + ID + "] 检测到 getDeviceOwnerComponent() 返回 null 但 mDeviceOwner.admin 非空，已按 admin 修正");
-                    logThrottled(module, Log.WARN,
-                            "检测到 getDeviceOwnerComponent() 返回 null 但 mDeviceOwner.admin 非空，已按 admin 修正",
-                            null);
+                    return chain.proceed();
+                } catch (NullPointerException e) {
+                    ModuleLog.e("补丁[" + ID + "] 原实现仍抛出 NPE，返回 false 避免崩溃", e);
+                    return false;
                 }
             }
-            int callNo = CALL_LOG_COUNT.incrementAndGet();
-            if (callNo <= 5) {
-                ModuleLog.i("补丁[" + ID + "] 第" + callNo + "次调用: admin=" + admin
-                        + " original=" + (originalThrew ? "<threw>" : original));
-            }
-            // 与原始字节码一致：mDeviceOwner 为空或 admin 为空时返回 null，否则返回 admin。
-            return admin;
         };
     }
 
-    private static Object readAdmin(Object owners) throws Exception {
+    private static ComponentName readDeviceOwnerComponent(Object dpm) throws Exception {
+        Field ownersField = mOwnersField;
+        if (ownersField == null) {
+            ownersField = findField(dpm.getClass(), "mOwners");
+            mOwnersField = ownersField;
+        }
+        Object owners = ownersField.get(dpm);
+        if (owners == null) return null;
+
         Field dataField = mDataField;
         if (dataField == null) {
             dataField = findField(owners.getClass(), "mData");
@@ -212,7 +265,37 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
             field = findField(ownerInfo.getClass(), "admin");
             adminField = field;
         }
-        return field.get(ownerInfo);
+        Object admin = field.get(ownerInfo);
+        return admin instanceof ComponentName ? (ComponentName) admin : null;
+    }
+
+    private static String[] getPackagesForUid(Object dpm, int uid, ClassLoader classLoader)
+            throws Exception {
+        Field injectorField = mInjectorField;
+        if (injectorField == null) {
+            injectorField = findField(dpm.getClass(), "mInjector");
+            mInjectorField = injectorField;
+        }
+        Object injector = injectorField.get(dpm);
+        if (injector == null) return null;
+
+        Method getIpm = getIPackageManagerMethod;
+        if (getIpm == null) {
+            getIpm = injector.getClass().getMethod("getIPackageManager");
+            getIpm.setAccessible(true);
+            getIPackageManagerMethod = getIpm;
+        }
+        Object ipm = getIpm.invoke(injector);
+
+        Method getPackages = getPackagesForUidMethod;
+        if (getPackages == null) {
+            Class<?> ipmClass = Class.forName(
+                    "android.content.pm.IPackageManager", false, classLoader);
+            getPackages = ipmClass.getMethod("getPackagesForUid", int.class);
+            getPackages.setAccessible(true);
+            getPackagesForUidMethod = getPackages;
+        }
+        return (String[]) getPackages.invoke(ipm, uid);
     }
 
     private static Field findField(Class<?> clazz, String name) throws NoSuchFieldException {
@@ -229,16 +312,11 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
         throw new NoSuchFieldException(name + " not found in " + clazz.getName());
     }
 
-    private static void logThrottled(XposedModule module, int priority, String message, Throwable t) {
-        if (module == null) return;
-        long now = SystemClock.uptimeMillis();
-        long last = LAST_MISMATCH_LOG_AT.get();
-        if (now - last < LOG_INTERVAL_MS) return;
-        if (!LAST_MISMATCH_LOG_AT.compareAndSet(last, now)) return;
-        if (t != null) {
-            module.log(priority, TAG, message, t);
-        } else {
-            module.log(priority, TAG, message);
+    private static String safeExecutableString(XposedInterface.HookHandle handle) {
+        try {
+            return String.valueOf(handle.getExecutable());
+        } catch (Throwable t) {
+            return "<error:" + t + ">";
         }
     }
 }
