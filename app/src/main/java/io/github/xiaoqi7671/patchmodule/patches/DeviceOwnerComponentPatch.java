@@ -30,11 +30,10 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
 
     private static final AtomicInteger CALL_LOG_COUNT = new AtomicInteger(0);
     private static volatile Field mOwnersField;
-    private static volatile Field mInjectorField;
     private static volatile Field mDataField;
     private static volatile Field mDeviceOwnerField;
     private static volatile Field adminField;
-    private static volatile Method getIPackageManagerMethod;
+    private static volatile Method getPackageManagerMethod;
     private static volatile Method getPackagesForUidMethod;
 
     private volatile boolean mEnabled;
@@ -271,21 +270,17 @@ public final class DeviceOwnerComponentPatch implements SystemPatch {
 
     private static String[] getPackagesForUid(Object dpm, int uid, ClassLoader classLoader)
             throws Exception {
-        Field injectorField = mInjectorField;
-        if (injectorField == null) {
-            injectorField = findField(dpm.getClass(), "mInjector");
-            mInjectorField = injectorField;
+        // Injector.getIPackageManager() 是包级私有方法，且实现就是
+        // AppGlobals.getPackageManager()，这里直接走 AppGlobals 避免反射访问失败。
+        Method getPm = getPackageManagerMethod;
+        if (getPm == null) {
+            Class<?> appGlobals = Class.forName("android.app.AppGlobals", false, classLoader);
+            getPm = appGlobals.getDeclaredMethod("getPackageManager");
+            getPm.setAccessible(true);
+            getPackageManagerMethod = getPm;
         }
-        Object injector = injectorField.get(dpm);
-        if (injector == null) return null;
-
-        Method getIpm = getIPackageManagerMethod;
-        if (getIpm == null) {
-            getIpm = injector.getClass().getMethod("getIPackageManager");
-            getIpm.setAccessible(true);
-            getIPackageManagerMethod = getIpm;
-        }
-        Object ipm = getIpm.invoke(injector);
+        Object ipm = getPm.invoke(null);
+        if (ipm == null) return null;
 
         Method getPackages = getPackagesForUidMethod;
         if (getPackages == null) {
