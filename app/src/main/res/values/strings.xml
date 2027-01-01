@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">补丁模块</string>
+    <string name="module_description">用于集中修复系统层小问题的 LSPosed 补丁模块</string>
+</resources>
